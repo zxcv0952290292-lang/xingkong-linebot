@@ -821,7 +821,7 @@ def health():
 
 @app.route("/version")
 def version():
-    return "2026-11-29-asset-inbox", 200
+    return "2026-11-29-asset-tag", 200
 
 def _tenant_token(tenant: str) -> str:
     """租戶 → 他自己的 OA token。跟 webhook 同一個來源（line_keys：env 優先，其次雲端加密欄位）。
@@ -1036,6 +1036,9 @@ def webhook_ferryman():
                 "其他事慢慢說，我都會看到。",
             ], token=FERRYMAN_CHANNEL_TOKEN)
         elif event["type"] == "message" and event["message"]["type"] == "text":
+            if asset_tag_cmd(event["source"].get("userId", ""), event["message"]["text"],
+                             event["replyToken"], FERRYMAN_CHANNEL_TOKEN):
+                continue
             m1_handle(event["source"].get("userId", "unknown"),
                       event["message"]["text"], event["replyToken"],
                       token=FERRYMAN_CHANNEL_TOKEN)
@@ -1228,17 +1231,68 @@ ASSET_MAX_MB = 45
 _ASSET_EXT = {"image": "jpg", "video": "mp4", "audio": "m4a"}
 
 
+
+# 店別標籤（2026-11-29 他：「先打前綴，檔案或影片會分兩次留言出來」）
+# LINE 一則訊息只能是文字「或」媒體，前綴跟檔案永遠是兩個事件，所以改成「切換」：
+# 先打一次「店 i微笑」，之後這個人傳的素材都標 i微笑，直到換別間、打「店 清除」或 ASSET_TAG_HOURS 過了。
+# 存在 module_status（Render 免費版會睡，記在記憶體裡睡醒就忘）。
+ASSET_TAG_HOURS = 2
+_ASSET_TAG_RE = re.compile(r"^(?:店|素材)[\s:：]+(.{1,20})$")
+
+
+def asset_tag_cmd(uid: str, text: str, reply_token: str, token: str) -> bool:
+    m = _ASSET_TAG_RE.match((text or "").strip())
+    if not m or not uid:
+        return False
+    tag = m.group(1).strip()
+    now = (datetime.utcnow() + timedelta(hours=8)).isoformat(timespec="seconds")
+    clear = tag in ("清除", "取消", "我的", "自己")
+    supa.upsert("module_status", [{"module_name": f"asset_tag:{uid}", "last_run": now,
+                                   "status": "off" if clear else "on", "detail": {"tag": tag, "at": now}}],
+                "module_name")
+    reply_message(reply_token, "好，接下來傳的素材算你自己的" if clear else
+                  f"好，接下來 {ASSET_TAG_HOURS} 小時內傳的照片、影片、檔案都標成「{tag}」\n換店再打一次「店 店名」，打「店 清除」就恢復", token=token)
+    return True
+
+
+def _asset_tag(uid: str) -> str:
+    try:
+        rows = supa.select("module_status", f"module_name=eq.asset_tag:{uid}&status=eq.on&select=detail", tenant="*")
+        d = (rows[0].get("detail") or {}) if rows else {}
+        at = datetime.fromisoformat(d.get("at", ""))
+        if datetime.utcnow() + timedelta(hours=8) - at < timedelta(hours=ASSET_TAG_HOURS):
+            return d.get("tag", "")
+    except Exception:
+        pass
+    return ""
+
+
 def asset_put(tid: str, msg: dict, uid: str, token: str) -> None:
     mid = msg["id"]; mtype = msg["type"]
     now = (datetime.utcnow() + timedelta(hours=8)).isoformat(timespec="seconds")
     d = {"tenant": tid, "uid": uid, "type": mtype, "at": now, "name": _line_profile_name(uid, token)}
+    tag = _asset_tag(uid) if uid else ""
+    if tag:
+        d["tag"] = tag
     if mtype == "file":
         d["filename"] = (msg.get("fileName") or "")[:120]
     status = "new"
+    auth = {"Authorization": f"Bearer {(token or '').strip()}"}
     try:
+        # 影片／語音 LINE 要先轉檔，轉好之前抓 content 會失敗——先等 transcoding=succeeded（最多約 90 秒）
+        if mtype in ("video", "audio"):
+            for _ in range(18):
+                t = requests.get(f"https://api-data.line.me/v2/bot/message/{mid}/content/transcoding",
+                                 headers=auth, timeout=10)
+                st = (t.json() if t.status_code == 200 else {}).get("status")
+                if t.status_code != 200 or st != "processing":
+                    d["transcoding"] = f"{t.status_code} {st or t.text[:80]}"
+                    break
+                time.sleep(5)
         r = requests.get(f"https://api-data.line.me/v2/bot/message/{mid}/content",
-                         headers={"Authorization": f"Bearer {token}"}, timeout=120, stream=True)
-        r.raise_for_status()
+                         headers=auth, timeout=120, stream=True)
+        if r.status_code >= 300:  # 把 LINE 回的原文留下來，401 到底是鑰匙還是別的才分得出來
+            raise RuntimeError(f"content {r.status_code}: {r.text[:120]}")
         buf = bytearray(); cap = ASSET_MAX_MB * 1024 * 1024
         for chunk in r.iter_content(1 << 16):
             buf.extend(chunk)
