@@ -85,8 +85,20 @@ def _from_db(tid: str) -> tuple[str, str]:
         return "", ""
 
 
+def _clean(x: str) -> str:
+    """鑰匙裡不該有任何空白。11-30 實測：LINE 後台複製長效 token 會在中間夾一個空白，
+    api.line.me（查名字、回覆）照收，api-data.line.me（下載圖片影片）一律 401——
+    @907ajfor 素材匣壞了三天就是這個。所以讀出來一律去空白，不靠人貼得乾淨。"""
+    return "".join(str(x or "").split())
+
+
 def get(tid: str, *, fresh: bool = False) -> tuple[str, str]:
     """那家店的 (secret, token)。拿不到回 ("", "")。"""
+    s, t = _raw_get(tid, fresh=fresh)
+    return _clean(s), _clean(t)
+
+
+def _raw_get(tid: str, *, fresh: bool = False) -> tuple[str, str]:
     s, t = _from_env(tid)
     if s and t:
         return s, t
@@ -112,6 +124,43 @@ def put(tid: str, secret: str, token: str) -> bool:
         raise RuntimeError(f"雲端沒有租戶 {tid}（先跑 python3 tenant.py --push {tid}）")
     cfg = rows[0].get("config") or {}
     cfg[FIELD] = {"secret": encrypt(secret), "token": encrypt(token)}
+    return bool(supa.update("tenants", f"id=eq.{tid}", {"config": cfg}, tenant="*"))
+
+
+_tok_cache: dict = {}
+
+
+def token_only(tid: str) -> str:
+    """只放了 token、secret 還在環境變數的那種（擺渡人主線 @907ajfor：11-30 重發 token，
+    secret 沒換、本機也沒有）。讀不到回 ""，呼叫端退回環境變數。5 分鐘快取，跟 get 一樣。"""
+    hit = _tok_cache.get(tid)
+    if hit and time.time() - hit[0] < _TTL:
+        return hit[1]
+    try:
+        rows = supa.select("tenants", f"id=eq.{tid}&select=config", tenant="*")
+        blob = (((rows or [{}])[0].get("config") or {}).get(FIELD) or {}).get("token")
+        t = _clean(decrypt(blob)) if blob else ""
+    except Exception as e:
+        print(f"[line_keys] {tid} token 讀不到：{type(e).__name__}")
+        t = ""
+    if t:
+        _tok_cache[tid] = (time.time(), t)
+    return t
+
+
+def put_token(tid: str, token: str) -> bool:
+    """只換 token（secret 不動）。讀→改→寫走 select_strict，理由同 put。"""
+    token = _clean(token)
+    if not token:
+        raise ValueError("token 不能是空的")
+    rows = supa.select_strict("tenants", f"id=eq.{tid}&select=config", tenant="*")
+    if not rows:
+        raise RuntimeError(f"雲端沒有租戶 {tid}")
+    cfg = rows[0].get("config") or {}
+    box = dict(cfg.get(FIELD) or {})
+    box["token"] = encrypt(token)
+    cfg[FIELD] = box
+    _tok_cache.pop(tid, None)
     return bool(supa.update("tenants", f"id=eq.{tid}", {"config": cfg}, tenant="*"))
 
 

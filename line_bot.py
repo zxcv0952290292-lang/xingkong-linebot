@@ -64,6 +64,13 @@ LINE_CHANNEL_TOKEN = os.environ["LINE_CHANNEL_TOKEN"]
 FERRYMAN_CHANNEL_SECRET = os.environ.get("FERRYMAN_CHANNEL_SECRET", "")
 FERRYMAN_CHANNEL_TOKEN = os.environ.get("FERRYMAN_CHANNEL_TOKEN", "")
 
+
+def _ferryman_token() -> str:
+    """擺渡人主線 @907ajfor 的 token：雲端（tenant_keys 那格，只放 token）優先，沒有才用 Render 環境變數。
+    11-30：重發 token 不用再進 Render——本機 line_keys.put_token("stanley", …) 就生效（5 分鐘快取）。
+    兩條都去空白（見 line_keys._clean：夾空白＝下載圖片影片 401）。"""
+    return line_keys.token_only("stanley") or "".join(FERRYMAN_CHANNEL_TOKEN.split())
+
 # ── FB 粉專（Messenger Platform）──────────────────────────────
 # 2026-08-26 他要粉專私訊也自動回。Messenger **有 webhook**，所以是即時的，
 # 不像 IG／Threads 私訊只能輪詢（Meta 不給個人帳號 webhook）。
@@ -821,14 +828,14 @@ def health():
 
 @app.route("/version")
 def version():
-    return "2026-11-30-shop-name-switch", 200
+    return "2026-11-30-token-from-cloud", 200
 
 def _tenant_token(tenant: str) -> str:
     """租戶 → 他自己的 OA token。跟 webhook 同一個來源（line_keys：env 優先，其次雲端加密欄位）。
     2026-10-28 不眠：這裡原本只讀 env 的 LINE_TOKEN_<TID>，用 tenant_keys.py 放進雲端的店
     自動回覆會動、中樞手動回覆卻說「token 未設定」。寧可失敗也不能拿別人的帳號替他發話。"""
     if tenant == "stanley":
-        return FERRYMAN_CHANNEL_TOKEN
+        return _ferryman_token()
     if not re.fullmatch(r"[A-Za-z0-9_]{1,32}", tenant or ""):
         return ""
     return line_keys.get(tenant)[1]
@@ -1011,7 +1018,7 @@ def webhook_ferryman():
     線上打這條路回 400（簽章錯）＝鑰匙已設；回 404 ＝鑰匙沒設。
     2026-08-26 實測回 400，所以 Render 上的環境變數是齊的。
     """
-    if not FERRYMAN_CHANNEL_SECRET or not FERRYMAN_CHANNEL_TOKEN:
+    if not FERRYMAN_CHANNEL_SECRET or not _ferryman_token():
         abort(404)
     signature = request.headers.get("X-Line-Signature", "")
     body = request.get_data(as_text=True)
@@ -1034,17 +1041,17 @@ def webhook_ferryman():
                 "③ 想讓我看看你的情況 → 直接跟我說你是做哪一行的、\n"
                 "　　現在最常被客人問到什麼\n\n"
                 "其他事慢慢說，我都會看到。",
-            ], token=FERRYMAN_CHANNEL_TOKEN)
+            ], token=_ferryman_token())
         elif event["type"] == "message" and event["message"]["type"] == "text":
             if asset_tag_cmd(event["source"].get("userId", ""), event["message"]["text"],
-                             event["replyToken"], FERRYMAN_CHANNEL_TOKEN):
+                             event["replyToken"], _ferryman_token()):
                 continue
             m1_handle(event["source"].get("userId", "unknown"),
                       event["message"]["text"], event["replyToken"],
-                      token=FERRYMAN_CHANNEL_TOKEN)
+                      token=_ferryman_token())
             _write_status("line_bot", "擺渡人OA已回覆", {"messages_today": _bump_messages_today()})
         elif event["type"] == "message" and event["message"]["type"] in ("image", "video", "audio", "file"):
-            asset_receive("stanley", event, FERRYMAN_CHANNEL_TOKEN)
+            asset_receive("stanley", event, _ferryman_token())
     return "OK"
 
 @app.route("/webhook/t/<tid>", methods=["POST"])
@@ -1388,7 +1395,7 @@ def webhook():
             print(f"[用戶訊息]: {user_message}")
             # 非主人 → M1 訊息與名單（規則自動回；小星空只服務主人）
             if user_id != OWNER_UID:
-                if ((_inbox_cfg()[0] or {}).get("clerk", {}).get("enabled")) and clerk_text("stanley", user_id, user_message, reply_token, FERRYMAN_CHANNEL_TOKEN):
+                if ((_inbox_cfg()[0] or {}).get("clerk", {}).get("enabled")) and clerk_text("stanley", user_id, user_message, reply_token, _ferryman_token()):
                     _write_status("line_bot", "文書指令", {"messages_today": _bump_messages_today()})
                     continue
                 m1_handle(user_id, user_message, reply_token)
@@ -1399,7 +1406,7 @@ def webhook():
                 supa.upsert("module_status", [{"module_name": "clerk:stanley:_ownermode", "last_run": _now, "status": "ok", "detail": {"until_minutes": 30}}], "module_name")
                 reply_message(reply_token, "🧾 收據模式開 30 分鐘：現在傳給我的圖都當發票入帳，不進信箱。打「今天」看合計。")
                 continue
-            if clerk_text("stanley", user_id, user_message, reply_token, FERRYMAN_CHANNEL_TOKEN):
+            if clerk_text("stanley", user_id, user_message, reply_token, _ferryman_token()):
                 _write_status("line_bot", "文書指令", {"messages_today": _bump_messages_today()})
                 continue
             # 「星空 ……」＝要給終端機那邊的 Claude Code，不走 AI、不花額度
@@ -1444,7 +1451,7 @@ def webhook():
               and event["source"].get("userId") != OWNER_UID
               and ((_inbox_cfg()[0] or {}).get("clerk", {}).get("enabled"))):
             try:
-                n = clerk_put("stanley", event["message"]["id"], event["source"].get("userId", ""), FERRYMAN_CHANNEL_TOKEN)
+                n = clerk_put("stanley", event["message"]["id"], event["source"].get("userId", ""), _ferryman_token())
                 reply_message(event["replyToken"], "📎 收據收到了，正在讀（約 1 分鐘）。讀好會回你：店名／日期／金額／類別。" + (f"\n今天第 {n} 張。" if n else ""))
             except Exception as e:
                 print(f"[clerk_put err] {e}")
@@ -1457,7 +1464,7 @@ def webhook():
         elif (event["type"] == "message" and event["message"]["type"] == "image"
               and event["source"].get("userId") == OWNER_UID and _owner_clerk_mode()):
             try:
-                n = clerk_put("stanley", event["message"]["id"], OWNER_UID, FERRYMAN_CHANNEL_TOKEN)
+                n = clerk_put("stanley", event["message"]["id"], OWNER_UID, _ferryman_token())
                 reply_message(event["replyToken"], "📎 收據收到了，正在讀（約 1 分鐘）。" + (f"今天第 {n} 張。" if n else ""))
             except Exception as e:
                 print(f"[clerk_put owner err] {e}")
