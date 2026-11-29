@@ -821,7 +821,7 @@ def health():
 
 @app.route("/version")
 def version():
-    return "2026-10-28-push-token", 200
+    return "2026-11-29-asset-inbox", 200
 
 def _tenant_token(tenant: str) -> str:
     """租戶 → 他自己的 OA token。跟 webhook 同一個來源（line_keys：env 優先，其次雲端加密欄位）。
@@ -1040,6 +1040,8 @@ def webhook_ferryman():
                       event["message"]["text"], event["replyToken"],
                       token=FERRYMAN_CHANNEL_TOKEN)
             _write_status("line_bot", "擺渡人OA已回覆", {"messages_today": _bump_messages_today()})
+        elif event["type"] == "message" and event["message"]["type"] in ("image", "video", "audio", "file"):
+            asset_receive("stanley", event, FERRYMAN_CHANNEL_TOKEN)
     return "OK"
 
 @app.route("/webhook/t/<tid>", methods=["POST"])
@@ -1081,6 +1083,13 @@ def webhook_tenant(tid):
                               "📎 收據收到了，正在讀（約 1 分鐘）。讀好會回你：店名／日期／金額／類別。" +
                               (f"\n今天第 {n} 張。" if n else ""), token=token)
                 _write_status("line_bot", f"{tid} 收據入帳", {"messages_today": _bump_messages_today()})
+            elif active and (cfg or {}).get("assets", {}).get("enabled"):
+                asset_receive(tid, event, token)
+        elif event["type"] == "message" and event["message"]["type"] in ("video", "audio", "file"):
+            # 素材匣：一店一條路的店，tenants.config.assets.enabled 為 true 才收（沒開＝跟以前一樣不理）
+            cfg, active = _tenant_cfg(tid)
+            if active and (cfg or {}).get("assets", {}).get("enabled"):
+                asset_receive(tid, event, token)
     return "OK"
 
 
@@ -1206,6 +1215,77 @@ def clerk_put(tid: str, mid: str, uid: str, token: str) -> int:
         return len(rows or [])
     except Exception:
         return 0
+
+# ── 素材匣（2026-11-29 他：「LINE開工，影片比較吃空間」）────────────────────
+# 店家把照片／影片／檔案傳到 LINE OA → 這裡存進 Storage（bucket assets）＋開一筆 module_status
+# asset:<tid>:<mid>（status=new）。轉 Telegram 不在這裡做（Render 沒有 TG 金鑰），
+# 由本機 asset_relay.py 撈 status=new 的轉過去。
+# ⚠️ webhook 不能卡：先用 reply 回「收到了」（reply 不吃月額度），下載上傳丟背景執行緒。
+# ⚠️ 影片吃空間：Supabase 免費版總共 1GB，單檔上限 50MB。超過 ASSET_MAX_MB 的不存，
+#    只記一筆 too_big 並請對方改傳雲端連結；影片轉到 Telegram 之後由 asset_relay 依保留天數清掉雲端那份。
+ASSET_BUCKET = "assets"
+ASSET_MAX_MB = 45
+_ASSET_EXT = {"image": "jpg", "video": "mp4", "audio": "m4a"}
+
+
+def asset_put(tid: str, msg: dict, uid: str, token: str) -> None:
+    mid = msg["id"]; mtype = msg["type"]
+    now = (datetime.utcnow() + timedelta(hours=8)).isoformat(timespec="seconds")
+    d = {"tenant": tid, "uid": uid, "type": mtype, "at": now, "name": _line_profile_name(uid, token)}
+    if mtype == "file":
+        d["filename"] = (msg.get("fileName") or "")[:120]
+    status = "new"
+    try:
+        r = requests.get(f"https://api-data.line.me/v2/bot/message/{mid}/content",
+                         headers={"Authorization": f"Bearer {token}"}, timeout=120, stream=True)
+        r.raise_for_status()
+        buf = bytearray(); cap = ASSET_MAX_MB * 1024 * 1024
+        for chunk in r.iter_content(1 << 16):
+            buf.extend(chunk)
+            if len(buf) > cap:
+                break
+        d["bytes"] = len(buf)
+        if len(buf) > cap:
+            status = "too_big"
+        else:
+            ext = _ASSET_EXT.get(mtype) or (d.get("filename", "").rsplit(".", 1)[-1][:8] if "." in d.get("filename", "") else "bin")
+            path = f"{tid}/{now[:10]}/{mid}.{ext}"
+            url = os.environ.get("SUPABASE_URL", ""); key = os.environ.get("SUPABASE_SERVICE_KEY", "")
+            up = requests.post(f"{url}/storage/v1/object/{ASSET_BUCKET}/{path}",
+                               headers={"apikey": key, "Authorization": f"Bearer {key}",
+                                        "Content-Type": r.headers.get("Content-Type", "application/octet-stream"),
+                                        "x-upsert": "true"}, data=bytes(buf), timeout=180)
+            if up.status_code >= 300:
+                raise RuntimeError(f"storage {up.status_code}: {up.text[:120]}")
+            d["path"] = path
+            d["url"] = f"{url}/storage/v1/object/public/{ASSET_BUCKET}/{path}"
+    except Exception as e:
+        status = "error"; d["error"] = f"{type(e).__name__}: {str(e)[:160]}"
+        print(f"[asset_put err {tid}/{mid}] {d['error']}")
+    supa.upsert("module_status", [{"module_name": f"asset:{tid}:{mid}", "last_run": now,
+                                   "status": status, "detail": d}], "module_name")
+    if status == "too_big":
+        try:  # 只在檔案太大時主動講一聲（push 會吃額度，所以只有這種情況才用）
+            requests.post("https://api.line.me/v2/bot/message/push",
+                          headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+                          json={"to": uid, "messages": [{"type": "text", "text":
+                                f"這個檔案超過 {ASSET_MAX_MB}MB，LINE 這邊收不下。可以傳 Google 雲端硬碟的連結給我，或是剪短一點再傳一次"}]},
+                          timeout=10)
+        except Exception:
+            pass
+
+
+def asset_receive(tid: str, event: dict, token: str) -> None:
+    """收到媒體：先 reply 一句、再丟背景存檔。"""
+    msg = event["message"]; uid = event["source"].get("userId", "")
+    word = {"image": "照片", "video": "影片", "audio": "語音", "file": "檔案"}.get(msg["type"], "檔案")
+    try:
+        reply_message(event["replyToken"], f"{word}收到了，我放進素材匣，之後排貼文會用到", token=token)
+    except Exception as e:
+        print(f"[asset reply err] {e}")
+    threading.Thread(target=asset_put, args=(tid, msg, uid, token), daemon=True).start()
+    _write_status("line_bot", f"{tid} 素材匣收件", {"messages_today": _bump_messages_today()})
+
 
 @app.route("/webhook", methods=["POST"])
 def webhook():
