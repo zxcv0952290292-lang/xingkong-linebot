@@ -821,7 +821,7 @@ def health():
 
 @app.route("/version")
 def version():
-    return "2026-11-29-asset-tag", 200
+    return "2026-11-30-shop-name-switch", 200
 
 def _tenant_token(tenant: str) -> str:
     """租戶 → 他自己的 OA token。跟 webhook 同一個來源（line_keys：env 優先，其次雲端加密欄位）。
@@ -1240,18 +1240,40 @@ ASSET_TAG_HOURS = 2
 _ASSET_TAG_RE = re.compile(r"^(?:店|素材)[\s:：]+(.{1,20})$")
 
 
+# 11-30 他：「『店』這個字拿掉，只要打店家名字就好」→ 他本人（OWNER_UID）直接打店名就切換。
+# 只認他本人：客人打「i微笑」是在問問題，要交給 AI 客服，不能被這裡吃掉。
+# 別名 → 標籤；開新店加一行（雲端也可用環境變數 ASSET_SHOPS="別名=標籤,別名=標籤" 補，不用改程式）。
+ASSET_SHOPS = {"i微笑": "i微笑", "微笑": "i微笑", "早餐店": "i微笑",
+               "不眠": "不眠", "咖啡廳": "不眠", "擺渡人": "擺渡人"}
+for _kv in os.environ.get("ASSET_SHOPS", "").split(","):
+    if "=" in _kv:
+        ASSET_SHOPS[_kv.split("=", 1)[0].strip()] = _kv.split("=", 1)[1].strip()
+_ASSET_CLEAR = ("清除", "取消", "我的", "自己")
+# LINE 的使用者 ID 是「每個提供者各一個」：他在小星空是 OWNER_UID，在 @907ajfor 是另一個（素材匣紀錄裡讀到的）。
+ASSET_OWNERS = {OWNER_UID, "U131e119e6d85a7430a3591880fd19e11",
+                *[x.strip() for x in os.environ.get("ASSET_OWNERS", "").split(",") if x.strip()]}
+
+
 def asset_tag_cmd(uid: str, text: str, reply_token: str, token: str) -> bool:
-    m = _ASSET_TAG_RE.match((text or "").strip())
-    if not m or not uid:
+    t = (text or "").strip()
+    m = _ASSET_TAG_RE.match(t)
+    if uid not in ASSET_OWNERS:   # 切換店別只給他本人；客人的話一律交給 AI 客服
         return False
-    tag = m.group(1).strip()
+    if m:
+        tag = m.group(1).strip()
+    elif uid in ASSET_OWNERS and (t in ASSET_SHOPS or t in _ASSET_CLEAR):
+        tag = ASSET_SHOPS.get(t, t)
+    else:
+        return False
+    if not uid:
+        return False
     now = (datetime.utcnow() + timedelta(hours=8)).isoformat(timespec="seconds")
     clear = tag in ("清除", "取消", "我的", "自己")
     supa.upsert("module_status", [{"module_name": f"asset_tag:{uid}", "last_run": now,
                                    "status": "off" if clear else "on", "detail": {"tag": tag, "at": now}}],
                 "module_name")
     reply_message(reply_token, "好，接下來傳的素材算你自己的" if clear else
-                  f"好，接下來 {ASSET_TAG_HOURS} 小時內傳的照片、影片、檔案都標成「{tag}」\n換店再打一次「店 店名」，打「店 清除」就恢復", token=token)
+                  f"好，接下來 {ASSET_TAG_HOURS} 小時內傳的照片、影片、檔案都標成「{tag}」\n換店就直接打別的店名，打「清除」就恢復", token=token)
     return True
 
 
