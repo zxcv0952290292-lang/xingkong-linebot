@@ -828,7 +828,7 @@ def health():
 
 @app.route("/version")
 def version():
-    return "2026-11-30-token-from-cloud", 200
+    return "2026-11-30-asset-box", 200
 
 def _tenant_token(tenant: str) -> str:
     """租戶 → 他自己的 OA token。跟 webhook 同一個來源（line_keys：env 優先，其次雲端加密欄位）。
@@ -1363,7 +1363,7 @@ def asset_receive(tid: str, event: dict, token: str) -> None:
     msg = event["message"]; uid = event["source"].get("userId", "")
     word = {"image": "照片", "video": "影片", "audio": "語音", "file": "檔案"}.get(msg["type"], "檔案")
     try:
-        reply_message(event["replyToken"], f"{word}收到了，我放進素材匣，之後排貼文會用到", token=token)
+        reply_message(event["replyToken"], f"{word}收到了，已經放進素材匣", token=token)
     except Exception as e:
         print(f"[asset reply err] {e}")
     threading.Thread(target=asset_put, args=(tid, msg, uid, token), daemon=True).start()
