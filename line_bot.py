@@ -828,7 +828,7 @@ def health():
 
 @app.route("/version")
 def version():
-    return "2026-11-30-asset-box", 200
+    return "2026-11-30-shop-fuzzy", 200
 
 def _tenant_token(tenant: str) -> str:
     """租戶 → 他自己的 OA token。跟 webhook 同一個來源（line_keys：env 優先，其次雲端加密欄位）。
@@ -1270,6 +1270,9 @@ def asset_tag_cmd(uid: str, text: str, reply_token: str, token: str) -> bool:
         tag = m.group(1).strip()
     elif uid in ASSET_OWNERS and (t in ASSET_SHOPS or t in _ASSET_CLEAR):
         tag = ASSET_SHOPS.get(t, t)
+    elif uid in ASSET_OWNERS and len(t) <= 12 and any(k in t for k in ASSET_SHOPS):
+        # 11-30：他打「微笑早餐」沒切到、蛋餅照片歸錯店 → 只要短句裡含店名就算（取最長的別名，「i微笑」優先於「微笑」）
+        tag = ASSET_SHOPS[max((k for k in ASSET_SHOPS if k in t), key=len)]
     else:
         return False
     if not uid:
