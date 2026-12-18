@@ -828,7 +828,7 @@ def health():
 
 @app.route("/version")
 def version():
-    return "2026-11-30-shop-fuzzy", 200
+    return "2026-12-18-group-silent", 200
 
 def _tenant_token(tenant: str) -> str:
     """租戶 → 他自己的 OA token。跟 webhook 同一個來源（line_keys：env 優先，其次雲端加密欄位）。
@@ -1054,6 +1054,43 @@ def webhook_ferryman():
             asset_receive("stanley", event, _ferryman_token())
     return "OK"
 
+def _group_seen(tid, event, token):
+    """2026-12-18：店的官方帳號被拉進店員群組（不眠要用來通知小葉）。
+    群組裡的話是店員在聊天，不是客人——**一律不自動回、不進名單**，只記兩件事：
+    群組 ID（之後月報／通知要推到這裡）、講過話的成員 ID 與名字（之後要 @ 某個人）。
+    存在 module_status 的 line_group:<tid>。"""
+    src = event.get("source") or {}
+    gid = src.get("groupId") or src.get("roomId")
+    if not gid:
+        return
+    key = f"line_group:{tid}"
+    try:
+        rows = supa.select("module_status", f"module_name=eq.{key}&select=detail") or []
+        d = (rows[0].get("detail") if rows else None) or {}
+        groups = d.get("groups") or {}
+        g = groups.get(gid) or {"type": src.get("type"), "members": {}, "first_seen": datetime.utcnow().isoformat()}
+        uid = src.get("userId")
+        if uid and uid not in g["members"]:
+            name = ""
+            try:
+                base = "group" if src.get("type") == "group" else "room"
+                r = requests.get(f"https://api.line.me/v2/bot/{base}/{gid}/member/{uid}",
+                                 headers={"Authorization": f"Bearer {token}"}, timeout=8)
+                if r.ok:
+                    name = r.json().get("displayName", "")
+            except Exception:
+                pass
+            g["members"][uid] = name
+        g["last_event"] = event.get("type")
+        g["last_seen"] = datetime.utcnow().isoformat()
+        groups[gid] = g
+        supa.upsert("module_status", [{"module_name": key, "status": "ok",
+                                       "last_run": datetime.utcnow().isoformat(),
+                                       "detail": {"groups": groups}}], "module_name")
+    except Exception as e:
+        print(f"[{tid}] 記群組失敗：{e}")
+
+
 @app.route("/webhook/t/<tid>", methods=["POST"])
 def webhook_tenant(tid):
     """一店一條路。開新客戶＝本機跑一行 `tenant_keys.py --set`，不用進 Render、不用重部署。
@@ -1073,6 +1110,9 @@ def webhook_tenant(tid):
         print(f"[{tid}] 簽名驗證失敗")
         abort(400)
     for event in json.loads(body).get("events", []):
+        if (event.get("source") or {}).get("type") in ("group", "room"):
+            _group_seen(tid, event, token)      # 店員群組：只記 ID，不回話
+            continue
         if event["type"] == "message" and event["message"]["type"] == "text":
             _uid = event["source"].get("userId", "unknown"); _txt = event["message"]["text"]
             _cfg, _active = _tenant_cfg(tid)
