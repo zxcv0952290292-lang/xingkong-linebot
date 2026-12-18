@@ -828,7 +828,7 @@ def health():
 
 @app.route("/version")
 def version():
-    return "2026-12-18-group-silent", 200
+    return "2026-12-18-xk-group", 200
 
 def _tenant_token(tenant: str) -> str:
     """租戶 → 他自己的 OA token。跟 webhook 同一個來源（line_keys：env 優先，其次雲端加密欄位）。
@@ -1428,6 +1428,13 @@ def webhook():
     print(f"[事件數量]: {len(events)}")
     for event in events:
         print(f"[事件類型]: {event['type']}")
+        # 2026-12-18：小星空被拉進「不眠深夜（中原店）」群組，用來 @小葉。
+        # 群組裡是店員在聊天——只記群組 ID 與成員，不走 AI、不走自動回（不然每句都回）。
+        if (event.get("source") or {}).get("type") in ("group", "room"):
+            _group_seen("xiaoxingkong", event, LINE_CHANNEL_TOKEN)
+            if event["type"] == "join":
+                reply_message(event["replyToken"], "小星空進來了 ⭐ 之後有狀況會在這裡通知。")
+            continue
         if event["type"] in ("follow", "join"):
             reply_token = event["replyToken"]
             reply_message(reply_token, "我是小星空 ⭐\n💰 理財  🌿 生活  💬 聊天\n什麼都可以問我！")
