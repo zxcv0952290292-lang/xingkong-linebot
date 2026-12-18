@@ -89,6 +89,11 @@ def _hits(text: str, rules: list) -> list:
     out = []
     for r in rules:
         kws = [kw for kw in (r.get("keywords") or []) if kw and kw in text]
+        # 12-18：pattern＝正則（不眠客人回「2位 15分鐘」「C4 1位」，關鍵字列舉不完）
+        if not kws and r.get("pattern"):
+            m = re.search(r["pattern"], text)
+            if m:
+                kws = [m.group(0)]
         if kws:
             out.append((r, kws))
     return out
@@ -198,7 +203,7 @@ def _fake_words(text: str) -> list:
 
 
 # 規則允許出現的欄位。多一個沒見過的鍵＝十之八九是打錯字，而且不會有任何錯誤訊息。
-KNOWN_RULE_KEYS = {"id", "keywords", "reply", "notify", "set_stage", "add_tags",
+KNOWN_RULE_KEYS = {"id", "keywords", "pattern", "reply", "notify", "set_stage", "add_tags",
                    "drop", "stage", "note", "_note"}
 
 

@@ -828,7 +828,7 @@ def health():
 
 @app.route("/version")
 def version():
-    return "2026-12-18-xk-group", 200
+    return "2026-12-18-party-pattern", 200
 
 def _tenant_token(tenant: str) -> str:
     """租戶 → 他自己的 OA token。跟 webhook 同一個來源（line_keys：env 優先，其次雲端加密欄位）。
