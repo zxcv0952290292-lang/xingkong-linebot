@@ -75,6 +75,8 @@ def _cfg(tid: str | None, cfg: "dict | None") -> dict:
 FUTURE_WORDS = ("明天", "明日", "後天", "下週", "下星期", "下禮拜", "禮拜", "星期",
                 "週一", "週二", "週三", "週四", "週五", "週六", "週日",
                 "假日", "連假", "過年", "初一", "初二", "號那天")
+# 12-20：「12/25 有公休嗎」被自動回營業時間（等於說那天有開）——日期跟節日也算「問別天」
+DATE_RE = re.compile(r"\d{1,2}\s*[/／月]\s*\d{1,2}|聖誕|平安夜|跨年|元旦|除夕|春節|國定假|颱風")
 # 回覆裡出現這些字＝那句話講的是「寫死的今天／每天」，客人問別天就會答錯
 TIME_FIXED_WORDS = ("今天", "每天", "公休", "營業時間")
 UNSURE_REPLY = "訊息收到了，這題我幫你確認一下，馬上回你。"
@@ -125,7 +127,7 @@ def _unsure(text: str, hits: list, reply: str) -> str:
     kw = max(hits[0][1], key=len)
     if len(kw) < 2 and len(text) > 4:
         return f"只靠單字「{kw}」命中，但客人寫了 {len(text)} 個字"
-    if any(w in text for w in FUTURE_WORDS) and any(w in reply for w in TIME_FIXED_WORDS):
+    if (any(w in text for w in FUTURE_WORDS) or DATE_RE.search(text)) and any(w in reply for w in TIME_FIXED_WORDS):
         return "客人問的是別天，這條回的卻是寫死的今天／每天"
     return ""
 
