@@ -158,13 +158,40 @@ def _live_vars(cfg: dict) -> dict:
     return v
 
 
-def classify(text: str, tid: str | None = None, cfg: "dict | None" = None) -> dict:
+def is_open(hours: "dict | None", now: "datetime | None" = None) -> bool:
+    """現在是不是營業時間（台北時間）。沒設 hours＝當作一直開著，行為不變。
+
+    格式跟座位表 seats.html 的 openNow() 同一份：{"open":14,"close":24,"closed_weekdays":[0..6]}，
+    weekday 0＝週日（JS getDay 的算法）。close 可以超過 24（例 26＝凌晨兩點）。"""
+    if not hours or hours.get("open") is None or hours.get("close") is None:
+        return True
+    n = (now or datetime.now(TZ)).astimezone(TZ)
+    wd = (n.weekday() + 1) % 7                 # Python 週一＝0 → JS 週日＝0
+    hr = n.hour + n.minute / 60
+    o, c = float(hours["open"]), float(hours["close"])
+    if c > 24 and hr < c - 24:                 # 跨午夜：凌晨那段算前一天的營業
+        prev = (wd + 6) % 7
+        return prev not in (hours.get("closed_weekdays") or [])
+    if wd in (hours.get("closed_weekdays") or []):
+        return False
+    return o <= hr < c
+
+
+def classify(text: str, tid: str | None = None, cfg: "dict | None" = None,
+             now: "datetime | None" = None) -> dict:
     """分類＋決定回覆。純函式，不碰資料庫——測試和 --dry 都走這裡。"""
     cfg = _cfg(tid, cfg)
     v = _live_vars(cfg)
     hits = _hits(text, cfg.get("rules") or [])
     if hits:
         hit = hits[0][0]
+        # 12-20 不眠：休息時間按候位要講「現在沒營業、不收候位」，不能回「幫你排進候位」。
+        # 規則有 off_hours_reply 就換那句；rule 記成 <id>_closed，
+        # 店員通知（staff_alert 只認 waitlist／party）不會半夜叫人，月報也分得開。
+        if hit.get("off_hours_reply") and not is_open(cfg.get("hours"), now):
+            return {"rule": f"{hit.get('id', '')}_closed",
+                    "reply": _render(hit["off_hours_reply"], v),
+                    "needs_human": False, "set_stage": "", "add_tags": [], "unsure": ""}
         reply = _render(hit.get("reply", ""), v)
         why = _unsure(text, hits, reply)
         if why:
@@ -204,7 +231,7 @@ def _fake_words(text: str) -> list:
 
 # 規則允許出現的欄位。多一個沒見過的鍵＝十之八九是打錯字，而且不會有任何錯誤訊息。
 KNOWN_RULE_KEYS = {"id", "keywords", "pattern", "reply", "notify", "set_stage", "add_tags",
-                   "drop", "stage", "note", "_note"}
+                   "drop", "stage", "note", "_note", "off_hours_reply"}
 
 
 def audit(tid: str | None = None, cfg: "dict | None" = None) -> list:
