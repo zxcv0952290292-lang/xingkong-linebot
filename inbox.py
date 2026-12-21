@@ -82,14 +82,19 @@ TIME_FIXED_WORDS = ("今天", "每天", "公休", "營業時間")
 UNSURE_REPLY = "訊息收到了，這題我幫你確認一下，馬上回你。"
 
 
-def _hits(text: str, rules: list) -> list:
+def _hits(text: str, rules: list, recent: "set | None" = None) -> list:
     """所有命中的規則（不是只有第一條），連同它命中的**所有**關鍵字。
+
+    recent＝這個人最近 N 分鐘內觸發過的規則 id。規則有 "after" 就要先命中過那條才算
+    （12-21 不眠：「上次我們5個人來」不該被當成回報人數，只有剛按過候位的才算）。
 
     原本是「命中第一條就停」，所以「同時像兩件事」的訊息看起來跟
     「明確就是這件事」完全一樣。要判斷有沒有把握，得先知道命中了幾條。
     """
     out = []
     for r in rules:
+        if r.get("after") and r["after"].get("rule") not in (recent or set()):
+            continue
         kws = [kw for kw in (r.get("keywords") or []) if kw and kw in text]
         # 12-18：pattern＝正則（不眠客人回「2位 15分鐘」「C4 1位」，關鍵字列舉不完）
         if not kws and r.get("pattern"):
@@ -180,11 +185,12 @@ def is_open(hours: "dict | None", now: "datetime | None" = None) -> bool:
 
 
 def classify(text: str, tid: str | None = None, cfg: "dict | None" = None,
-             now: "datetime | None" = None) -> dict:
-    """分類＋決定回覆。純函式，不碰資料庫——測試和 --dry 都走這裡。"""
+             now: "datetime | None" = None, recent: "set | None" = None) -> dict:
+    """分類＋決定回覆。純函式，不碰資料庫——測試和 --dry 都走這裡。
+    recent＝呼叫端查好的「這個人最近觸發過的規則」（見 _recent_rules）。"""
     cfg = _cfg(tid, cfg)
     v = _live_vars(cfg)
-    hits = _hits(text, cfg.get("rules") or [])
+    hits = _hits(text, cfg.get("rules") or [], recent)
     if hits:
         hit = hits[0][0]
         # 12-20 不眠：休息時間按候位要講「現在沒營業、不收候位」，不能回「幫你排進候位」。
@@ -233,7 +239,31 @@ def _fake_words(text: str) -> list:
 
 # 規則允許出現的欄位。多一個沒見過的鍵＝十之八九是打錯字，而且不會有任何錯誤訊息。
 KNOWN_RULE_KEYS = {"id", "keywords", "pattern", "reply", "notify", "set_stage", "add_tags",
-                   "drop", "stage", "note", "_note", "off_hours_reply"}
+                   "drop", "stage", "note", "_note", "off_hours_reply", "after"}
+
+
+def _recent_rules(channel: str, uid: str, cfg: dict, tid: str | None) -> set:
+    """這個人在各規則 after.minutes 內觸發過哪些規則。沒有規則用 after 就不查資料庫。
+    查失敗回空集合＝寧可不認人數（交給 fallback／店員），也不亂回「幫你記下了」。"""
+    need = [r["after"] for r in cfg.get("rules") or [] if r.get("after")]
+    if not need:
+        return set()
+    import supa
+    mins = max(int(a.get("minutes", 30)) for a in need)
+    try:
+        c = supa.select_strict("contacts", f"channel=eq.{channel}&channel_uid=eq.{uid}&select=id",
+                               tenant=tid)
+        if not c:
+            return set()
+        since = (datetime.now(TZ) - timedelta(minutes=mins)).isoformat()
+        rows = supa.select_strict(
+            "conversations",
+            f"contact_id=eq.{c[0]['id']}&direction=eq.in&created_at=gte.{since.replace('+', '%2B')}"
+            f"&select=matched_rule,created_at", tenant=tid) or []
+    except Exception as e:
+        print(f"[inbox] 查最近規則失敗：{str(e)[:60]}")
+        return set()
+    return {m["matched_rule"] for m in rows if m.get("matched_rule")}
 
 
 def audit(tid: str | None = None, cfg: "dict | None" = None) -> list:
@@ -334,7 +364,7 @@ def handle(channel: str, uid: str, text: str, name: str = "",
     """
     import supa
     cfg = _cfg(tid, cfg)
-    r = classify(text, tid, cfg)
+    r = classify(text, tid, cfg, recent=_recent_rules(channel, uid, cfg, tid))
     # 規則答不出來 → 問知識層。answerer 是呼叫端注入的 `f(question, card) -> str|None`
     # （本機綁 brain.ask、雲端綁 API），這支不認識任何模型。
     # ⚠️ needs_human 保持 True：知識層給的是「有用的資訊」，不是「這題結案了」。
@@ -378,13 +408,14 @@ def main() -> int:
     ap.add_argument("--name", default="", help="顯示名稱")
     ap.add_argument("--channel", default="line")
     ap.add_argument("--tenant", default=None, help="租戶（預設看 TENANT 環境變數）")
+    ap.add_argument("--after", default="", help="--dry 時假裝這個人最近觸發過的規則，逗號分隔")
     ap.add_argument("--audit", action="store_true", help="規則體檢（開店關卡）")
     ap.add_argument("--contacts", action="store_true", help="看名單")
     ap.add_argument("--pending", action="store_true", help="待人工接手的訊息")
     a = ap.parse_args()
 
     if a.dry:
-        print(json.dumps(classify(a.dry, a.tenant), ensure_ascii=False, indent=2))
+        print(json.dumps(classify(a.dry, a.tenant, recent=set(filter(None, a.after.split(",")))), ensure_ascii=False, indent=2))
         return 0
 
     if a.handle:
