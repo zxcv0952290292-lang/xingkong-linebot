@@ -19,15 +19,17 @@ TZ = timezone(timedelta(hours=8))
 
 
 def kind(rule: "str | None") -> str:
-    """seat＝候位／回報人數，miss＝系統沒回的，空字串＝不用吵店員。"""
+    """seat＝候位／回報人數，cancel＝客人取消候位（系統已回），miss＝系統沒回的，空字串＝不用吵店員。"""
     if rule in ("waitlist", "party"):
         return "seat"
+    if rule == "cancel":
+        return "cancel"
     return "miss" if not rule or rule == "knowledge" else ""
 
 
-def summary(seat: int, miss: int) -> str:
+def summary(seat: int, miss: int, cancel: int = 0) -> str:
     """只講則數，不貼客人名字和原文（12-21 他定）。"""
-    parts = ([f"🪑 候位／回報人數 {seat} 則"] if seat else []) + ([f"💬 系統沒回的 {miss} 則"] if miss else [])
+    parts = ([f"🪑 候位／回報人數 {seat} 則"] if seat else []) + ([f"🚫 取消候位 {cancel} 則"] if cancel else []) + ([f"💬 系統沒回的 {miss} 則"] if miss else [])
     return "【LINE 後台有新訊息】\n" + "\n".join(parts) + f"\n\n到後台看：{PORTAL}"
 
 

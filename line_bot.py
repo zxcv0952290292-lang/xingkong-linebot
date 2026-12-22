@@ -426,7 +426,7 @@ def _answerer(question, card):
 
 
 def staff_ping(tid, cfg, name, r, text):
-    """客人按候位／回報人數／系統沒回 → 當下推到店員的 Telegram 群組（2026-12-22，原本靠他的 Mac 每 2 分鐘查）。
+    """客人按候位／回報人數／取消候位／系統沒回 → 當下推到店員的 Telegram 群組（2026-12-22，原本靠他的 Mac 每 2 分鐘查）。
     送成功才留記號；沒記號的 3 分鐘後由本機 staff_alert.py 補。金鑰沒設＝這裡不送，全部由本機補。
     跑在背景執行緒，任何錯都不准影響回客人。"""
     try:
@@ -435,7 +435,7 @@ def staff_ping(tid, cfg, name, r, text):
         k = staff_note.kind(r.get("rule"))
         if not chat or not tok or not k or (name or "").startswith("測試_"):
             return
-        if staff_note.send(tok, chat, staff_note.summary(int(k == "seat"), int(k == "miss"))):
+        if staff_note.send(tok, chat, staff_note.summary(int(k == "seat"), int(k == "miss"), int(k == "cancel"))):
             ok = staff_note.mark(tid, r.get("contact_id"), text)
             print(f"[staff_ping {tid}] 已送 {k}，記號 {'ok' if ok else '沒寫進去'}", flush=True)
     except Exception as e:
@@ -849,7 +849,7 @@ def health():
 
 @app.route("/version")
 def version():
-    return "2026-12-22-staff-cloud", 200
+    return "2026-12-22-cancel", 200
 
 @app.route("/tasks/partner_watch", methods=["GET", "POST"])
 def task_partner_watch():

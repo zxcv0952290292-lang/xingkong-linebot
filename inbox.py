@@ -82,10 +82,22 @@ TIME_FIXED_WORDS = ("今天", "每天", "公休", "營業時間")
 UNSURE_REPLY = "訊息收到了，這題我幫你確認一下，馬上回你。"
 
 
-def _hits(text: str, rules: list, recent: "set | None" = None) -> list:
+def _after_ok(after: dict, recent: "dict | set | None") -> bool:
+    """規則的 after：這個人 minutes 分鐘內觸發過 rule 才算；unless 那條比它更晚發生就不算
+    （12-22：取消之後講「下次我們兩位再來」，不能又回「幫你記下了」）。
+    recent＝{規則 id: 幾分鐘前}。分鐘數要逐條比，不能共用最長的那個。"""
+    ages = recent if isinstance(recent, dict) else {k: 0 for k in recent or ()}
+    age = ages.get(after.get("rule"))
+    if age is None or age > int(after.get("minutes", 30)):
+        return False
+    u = ages.get(after.get("unless")) if after.get("unless") else None
+    return u is None or u > age
+
+
+def _hits(text: str, rules: list, recent: "dict | set | None" = None) -> list:
     """所有命中的規則（不是只有第一條），連同它命中的**所有**關鍵字。
 
-    recent＝這個人最近 N 分鐘內觸發過的規則 id。規則有 "after" 就要先命中過那條才算
+    recent＝{規則 id: 幾分鐘前觸發的}（給 set 就當剛剛）。規則有 "after" 就要先命中過那條才算
     （12-21 不眠：「上次我們5個人來」不該被當成回報人數，只有剛按過候位的才算）。
 
     原本是「命中第一條就停」，所以「同時像兩件事」的訊息看起來跟
@@ -93,7 +105,7 @@ def _hits(text: str, rules: list, recent: "set | None" = None) -> list:
     """
     out = []
     for r in rules:
-        if r.get("after") and r["after"].get("rule") not in (recent or set()):
+        if r.get("after") and not _after_ok(r["after"], recent):
             continue
         kws = [kw for kw in (r.get("keywords") or []) if kw and kw in text]
         # 12-18：pattern＝正則（不眠客人回「2位 15分鐘」「C4 1位」，關鍵字列舉不完）
@@ -126,6 +138,10 @@ def _unsure(text: str, hits: list, reply: str) -> str:
     # 老闆一定看得到，而它的話術（「留車型和時間」之類）比一句「我確認一下」有用。
     # 這一關刻意放寬——關太緊會讓系統什麼都不敢答，那比答錯更沒價值。
     if hits[0][0].get("notify"):
+        return ""
+    # wins＝這條自己的 pattern 已經排除模糊講法，同時像別條也照它走
+    # （12-22「取消候位」一定同時命中「候位」，不能因此回「我確認一下」）
+    if hits[0][0].get("wins"):
         return ""
     if len(hits) > 1 and not _same_thing([kws for _, kws in hits]):
         return "同時命中 " + "／".join(r.get("id", "?") for r, _ in hits[:3])
@@ -185,7 +201,7 @@ def is_open(hours: "dict | None", now: "datetime | None" = None) -> bool:
 
 
 def classify(text: str, tid: str | None = None, cfg: "dict | None" = None,
-             now: "datetime | None" = None, recent: "set | None" = None) -> dict:
+             now: "datetime | None" = None, recent: "dict | set | None" = None) -> dict:
     """分類＋決定回覆。純函式，不碰資料庫——測試和 --dry 都走這裡。
     recent＝呼叫端查好的「這個人最近觸發過的規則」（見 _recent_rules）。"""
     cfg = _cfg(tid, cfg)
@@ -213,6 +229,7 @@ def classify(text: str, tid: str | None = None, cfg: "dict | None" = None,
             "needs_human": bool(hit.get("notify")),
             "set_stage": hit.get("set_stage", ""),
             "add_tags": list(hit.get("add_tags") or []),
+            "drop_tags": list(hit.get("drop_tags") or []),
             "unsure": "",
         }
     fb = cfg.get("fallback") or {}
@@ -239,22 +256,22 @@ def _fake_words(text: str) -> list:
 
 # 規則允許出現的欄位。多一個沒見過的鍵＝十之八九是打錯字，而且不會有任何錯誤訊息。
 KNOWN_RULE_KEYS = {"id", "keywords", "pattern", "reply", "notify", "set_stage", "add_tags",
-                   "drop", "stage", "note", "_note", "off_hours_reply", "after"}
+                   "drop", "stage", "note", "_note", "off_hours_reply", "after", "drop_tags", "wins"}
 
 
-def _recent_rules(channel: str, uid: str, cfg: dict, tid: str | None) -> set:
-    """這個人在各規則 after.minutes 內觸發過哪些規則。沒有規則用 after 就不查資料庫。
-    查失敗回空集合＝寧可不認人數（交給 fallback／店員），也不亂回「幫你記下了」。"""
+def _recent_rules(channel: str, uid: str, cfg: dict, tid: str | None) -> dict:
+    """{規則 id: 這個人最後一次觸發是幾分鐘前}。沒有規則用 after 就不查資料庫。
+    查失敗回空的＝寧可不認人數（交給 fallback／店員），也不亂回「幫你記下了」。"""
     need = [r["after"] for r in cfg.get("rules") or [] if r.get("after")]
     if not need:
-        return set()
+        return {}
     import supa
     mins = max(int(a.get("minutes", 30)) for a in need)
     try:
         c = supa.select_strict("contacts", f"channel=eq.{channel}&channel_uid=eq.{uid}&select=id",
                                tenant=tid)
         if not c:
-            return set()
+            return {}
         since = (datetime.now(TZ) - timedelta(minutes=mins)).isoformat()
         rows = supa.select_strict(
             "conversations",
@@ -262,8 +279,15 @@ def _recent_rules(channel: str, uid: str, cfg: dict, tid: str | None) -> set:
             f"&select=matched_rule,created_at", tenant=tid) or []
     except Exception as e:
         print(f"[inbox] 查最近規則失敗：{str(e)[:60]}")
-        return set()
-    return {m["matched_rule"] for m in rows if m.get("matched_rule")}
+        return {}
+    out: dict = {}
+    for m in rows:
+        if not m.get("matched_rule"):
+            continue
+        at = datetime.fromisoformat(re.sub(r"\.\d+", "", m["created_at"]).replace("Z", "+00:00"))
+        age = max(0.0, (datetime.now(TZ) - at).total_seconds() / 60)
+        out[m["matched_rule"]] = min(age, out.get(m["matched_rule"], age))
+    return out
 
 
 def audit(tid: str | None = None, cfg: "dict | None" = None) -> list:
@@ -335,9 +359,10 @@ def _upsert_contact(channel: str, uid: str, name: str, r: dict,
         if r["set_stage"]:
             patch["stage"] = r["set_stage"]
         tags = list(c.get("tags") or [])
-        new_tags = [t for t in r["add_tags"] if t not in tags]
-        if new_tags:
-            patch["tags"] = tags + new_tags
+        want = [t for t in tags if t not in (r.get("drop_tags") or [])]
+        want += [t for t in r["add_tags"] if t not in want]
+        if want != tags:
+            patch["tags"] = want
         supa.update("contacts", f"id=eq.{c['id']}", patch, tenant=tid)
         return c["id"]
     supa.insert("contacts", [{
@@ -408,14 +433,14 @@ def main() -> int:
     ap.add_argument("--name", default="", help="顯示名稱")
     ap.add_argument("--channel", default="line")
     ap.add_argument("--tenant", default=None, help="租戶（預設看 TENANT 環境變數）")
-    ap.add_argument("--after", default="", help="--dry 時假裝這個人最近觸發過的規則，逗號分隔")
+    ap.add_argument("--after", default="", help="--dry 時假裝這個人最近觸發過的規則，逗號分隔；可寫 waitlist:90＝90 分鐘前")
     ap.add_argument("--audit", action="store_true", help="規則體檢（開店關卡）")
     ap.add_argument("--contacts", action="store_true", help="看名單")
     ap.add_argument("--pending", action="store_true", help="待人工接手的訊息")
     a = ap.parse_args()
 
     if a.dry:
-        print(json.dumps(classify(a.dry, a.tenant, recent=set(filter(None, a.after.split(",")))), ensure_ascii=False, indent=2))
+        print(json.dumps(classify(a.dry, a.tenant, recent={k.split(":")[0]: float((k.split(":") + ["0"])[1]) for k in a.after.split(",") if k}), ensure_ascii=False, indent=2))
         return 0
 
     if a.handle:
