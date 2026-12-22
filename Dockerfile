@@ -10,6 +10,8 @@ COPY supa.py .
 COPY line_keys.py .
 COPY inbox.py .
 COPY knowledge.py .
+COPY staff_note.py .
+COPY partner_watch.py .
 COPY stock_names.json .
 
 ENV PORT=8080

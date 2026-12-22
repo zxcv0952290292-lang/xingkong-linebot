@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 os.environ.setdefault("TENANT_SCOPE", "1")  # 雲端沒有 .env，租戶隔離開關用環境變數
 import supa  # Supabase 對話記憶（重啟不忘）
 import inbox as m1  # M1 訊息與名單：非主人的訊息走規則自動回（設定在 tenants.config）
+import staff_note  # 店員通知：內容、送過沒的記號（跟本機 staff_alert.py 共用）
 import line_keys  # 一家店的 LINE 鑰匙放哪裡（env 優先，其次雲端加密欄位）
 
 # ─── shared status logger（雲端寫 /tmp，Log 中會列印）───────
@@ -331,6 +332,8 @@ def _tenant_cfg(tid):
             ov = conf.get("owner_vars") or {}
             if cfg and ov:
                 cfg = dict(cfg, vars={**(cfg.get("vars") or {}), **ov})
+            if cfg:
+                cfg = dict(cfg, staff_alert=conf.get("staff_alert") or {})
             active = (rows[0].get("status") or "active") == "active"
             if cfg and cfg.get("rules") is not None:
                 _TENANT_CACHE[tid] = {"at": time.time(), "cfg": cfg, "active": active}
@@ -422,6 +425,23 @@ def _answerer(question, card):
         return None
 
 
+def staff_ping(tid, cfg, name, r, text):
+    """客人按候位／回報人數／系統沒回 → 當下推到店員的 Telegram 群組（2026-12-22，原本靠他的 Mac 每 2 分鐘查）。
+    送成功才留記號；沒記號的 3 分鐘後由本機 staff_alert.py 補。金鑰沒設＝這裡不送，全部由本機補。
+    跑在背景執行緒，任何錯都不准影響回客人。"""
+    try:
+        chat = str(((cfg or {}).get("staff_alert") or {}).get("tg_chat") or "")
+        tok = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+        k = staff_note.kind(r.get("rule"))
+        if not chat or not tok or not k or (name or "").startswith("測試_"):
+            return
+        if staff_note.send(tok, chat, staff_note.summary(int(k == "seat"), int(k == "miss"))):
+            ok = staff_note.mark(tid, r.get("contact_id"), text)
+            print(f"[staff_ping {tid}] 已送 {k}，記號 {'ok' if ok else '沒寫進去'}", flush=True)
+    except Exception as e:
+        print(f"[staff_ping {tid}] {type(e).__name__}", flush=True)
+
+
 def m1_handle(user_id, user_message, reply_token, token=None, tid="stanley"):
     """訪客訊息：接住→認人→分類→自動回→記錄；該人工的推播叫主人。
     token＝這則訊息來自哪個 OA 就用哪把鑰匙回（None＝小星空）。通知主人永遠走小星空。
@@ -434,9 +454,9 @@ def m1_handle(user_id, user_message, reply_token, token=None, tid="stanley"):
         reply_message(reply_token, "收到你的訊息了，我們會盡快回覆你。", token=token)
         notify_owner(f"🔔 有訪客訊息（M1 設定讀不到，先用備援回覆）\n訪客說：{user_message[:80]}")
         return
+    name = _line_profile_name(user_id, token=token)
     try:
-        r = m1.handle("line", user_id, user_message,
-                      name=_line_profile_name(user_id, token=token),
+        r = m1.handle("line", user_id, user_message, name=name,
                       tid=tid, cfg=cfg, answerer=_answerer, quiet=True)
     except Exception as e:
         print(f"[m1 err] {e}")
@@ -445,6 +465,7 @@ def m1_handle(user_id, user_message, reply_token, token=None, tid="stanley"):
         return
     if r.get("reply"):
         reply_message(reply_token, r["reply"], token=token)
+    threading.Thread(target=staff_ping, args=(tid, cfg, name, r, user_message), daemon=True).start()
     if r.get("needs_human"):
         why = r.get("unsure") or f"規則：{r.get('rule') or '沒命中'}"
         where = "" if tid == "stanley" else f"【{tid}】"
@@ -828,7 +849,42 @@ def health():
 
 @app.route("/version")
 def version():
-    return "2026-12-21-party-after", 200
+    return "2026-12-22-staff-cloud", 200
+
+@app.route("/tasks/partner_watch", methods=["GET", "POST"])
+def task_partner_watch():
+    """行銷管理中心通知（表單送出／新約／明天提醒）。cf_keepalive 每 2 分鐘叫一次（2026-12-22 從 Mac 搬來）。
+    不收任何參數、不回任何資料；一分鐘內只有一個搶得到（partner_watch._claim，資料庫端原子鎖），所以被亂叫也不會重複送。三個環境變數沒放齊就不跑，讓本機接手。"""
+    miss = [k for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_MARKETING_CHAT", "HQ_READ") if not os.environ.get(k)]
+    if miss:
+        print(f"[partner_watch] 環境變數沒放齊：{miss}", flush=True)
+        return jsonify({"ok": False, "ready": False})
+    try:
+        import partner_watch
+        return jsonify({"ok": partner_watch.check(False, by="cloud") == 0})
+    except Exception as e:
+        print(f"[partner_watch] {type(e).__name__}", flush=True)
+        return jsonify({"ok": False}), 500
+
+@app.route("/staff_ready/<tid>")
+def staff_ready(tid):
+    """雲端能不能通知這家店的店員？只回是／否，不送訊息、不露金鑰和群組 ID。
+    要帶 X-Staff-Key（由機器人金鑰推導，本機算得出來、外人算不出來）；不對一律 404。"""
+    tok = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    want = hashlib.sha256(f"staff_ready:{tok}".encode()).hexdigest()
+    if not tok or not hmac.compare_digest(want, request.headers.get("X-Staff-Key", "")) \
+            or not re.fullmatch(r"[A-Za-z0-9_]{1,32}", tid or ""):
+        abort(404)
+    cfg, _ = _tenant_cfg(tid)
+    chat = str(((cfg or {}).get("staff_alert") or {}).get("tg_chat") or "")
+    seen = False
+    if chat and tok:
+        try:
+            seen = requests.post(f"https://api.telegram.org/bot{tok}/getChat",
+                                 json={"chat_id": chat}, timeout=10).status_code == 200
+        except Exception:
+            pass
+    return jsonify({"token": bool(tok), "chat": bool(chat), "group_reachable": seen})
 
 def _tenant_token(tenant: str) -> str:
     """租戶 → 他自己的 OA token。跟 webhook 同一個來源（line_keys：env 優先，其次雲端加密欄位）。
