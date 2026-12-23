@@ -849,7 +849,7 @@ def health():
 
 @app.route("/version")
 def version():
-    return "2026-12-22-cancel", 200
+    return "2026-12-23-closed-dates", 200
 
 @app.route("/tasks/partner_watch", methods=["GET", "POST"])
 def task_partner_watch():

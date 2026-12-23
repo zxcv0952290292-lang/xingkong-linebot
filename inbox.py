@@ -181,6 +181,37 @@ def _live_vars(cfg: dict) -> dict:
     return v
 
 
+def closure(hours: "dict | None", now: "datetime | None" = None) -> "tuple[str, dict]":
+    """店休（2026-12-23 不眠 12/25–1/1）。回 (狀態, 那一段)：now＝店休中／soon＝14 天內要休／""＝沒有。
+    hours.closed_dates = [{"from":"2026-12-25","to":"2027-01-01","notice":"客人看的那句"}]，頭尾都算休。
+    日期過了自動失效，不用記得改回來。座位頁 seats.html、海巡 engage.py 讀同一份。"""
+    d = (now or datetime.now(TZ)).astimezone(TZ).date()
+    soon: "tuple[str, dict]" = ("", {})
+    for c in (hours or {}).get("closed_dates") or []:
+        a = datetime.fromisoformat(c["from"]).date()
+        b = datetime.fromisoformat(c["to"]).date()
+        if a <= d <= b:
+            return "now", c
+        if d < a <= d + timedelta(days=14) and not soon[0]:
+            soon = ("soon", c)
+    return soon
+
+
+_HOLIDAY_MD = (("聖誕", (12, 25)), ("跨年", (12, 31)), ("元旦", (1, 1)))
+
+
+def _asks_closed_day(text: str, c: dict) -> bool:
+    """客人問的日期有沒有落在店休那段（12/28、12月28日、聖誕、跨年、元旦）。"""
+    want = {(int(m), int(d)) for m, d in re.findall(r"(\d{1,2})\s*[/／月]\s*(\d{1,2})", text)}
+    want |= {md for w, md in _HOLIDAY_MD if w in text}
+    d, b = datetime.fromisoformat(c["from"]).date(), datetime.fromisoformat(c["to"]).date()
+    while want and d <= b:
+        if (d.month, d.day) in want:
+            return True
+        d += timedelta(days=1)
+    return False
+
+
 def is_open(hours: "dict | None", now: "datetime | None" = None) -> bool:
     """現在是不是營業時間（台北時間）。沒設 hours＝當作一直開著，行為不變。
 
@@ -189,6 +220,8 @@ def is_open(hours: "dict | None", now: "datetime | None" = None) -> bool:
     if not hours or hours.get("open") is None or hours.get("close") is None:
         return True
     n = (now or datetime.now(TZ)).astimezone(TZ)
+    if closure(hours, n)[0] == "now":
+        return False
     wd = (n.weekday() + 1) % 7                 # Python 週一＝0 → JS 週日＝0
     hr = n.hour + n.minute / 60
     o, c = float(hours["open"]), float(hours["close"])
@@ -209,6 +242,14 @@ def classify(text: str, tid: str | None = None, cfg: "dict | None" = None,
     hits = _hits(text, cfg.get("rules") or [], recent)
     if hits:
         hit = hits[0][0]
+        # 12-23 店休：規則的 closure＝replace（整句換成店休公告）／append（原句後面補一句）。
+        # 收候位的那幾條（有 off_hours_reply）一律 replace。rule 記 <id>_closed，不會叫店員。
+        st, c = closure(cfg.get("hours"), now)
+        mode = hit.get("closure") or ("replace" if hit.get("off_hours_reply") else "")
+        if st and mode:
+            if (st == "now" and mode == "replace") or _asks_closed_day(text, c):
+                return {"rule": f"{hit.get('id', '')}_closed", "reply": c["notice"],
+                        "needs_human": False, "set_stage": "", "add_tags": [], "unsure": ""}
         # 12-20 不眠：休息時間按候位要講「現在沒營業、不收候位」，不能回「幫你排進候位」。
         # 規則有 off_hours_reply 就換那句；rule 記成 <id>_closed，
         # 店員通知（staff_alert 只認 waitlist／party）不會半夜叫人，月報也分得開。
@@ -223,6 +264,10 @@ def classify(text: str, tid: str | None = None, cfg: "dict | None" = None,
             # 月報看得到、規則回顧時就知道要補哪一條。階段也不動。
             return {"rule": "", "reply": UNSURE_REPLY, "needs_human": True,
                     "set_stage": "", "add_tags": [], "unsure": why}
+        # 店休中：地址、插座照答，後面補店休；快要店休：問營業時間、座位的先提醒
+        if reply and (st == "now" and mode == "append"
+                      or st == "soon" and hit.get("closure") == "replace"):
+            reply = f"{reply}\n\n{c['notice']}"
         return {
             "rule": hit.get("id", ""),
             "reply": reply or None,
@@ -256,7 +301,7 @@ def _fake_words(text: str) -> list:
 
 # 規則允許出現的欄位。多一個沒見過的鍵＝十之八九是打錯字，而且不會有任何錯誤訊息。
 KNOWN_RULE_KEYS = {"id", "keywords", "pattern", "reply", "notify", "set_stage", "add_tags",
-                   "drop", "stage", "note", "_note", "off_hours_reply", "after", "drop_tags", "wins"}
+                   "drop", "stage", "note", "_note", "off_hours_reply", "after", "drop_tags", "wins", "closure"}
 
 
 def _recent_rules(channel: str, uid: str, cfg: dict, tid: str | None) -> dict:
