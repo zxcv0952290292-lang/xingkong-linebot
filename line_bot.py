@@ -554,7 +554,7 @@ def list_alerts(uid):
     rows = supa.select("module_status", f"module_name=like.{ALERT_PREFIX}:{uid}:*&select=detail")
     return [r["detail"] for r in rows if (r.get("detail") or {}).get("active")]
 
-def cancel_alert(uid, code):
+def cancel_alert(uid, code):   # 讀改寫豁免：讀不到就 return False，不會寫
     rows = supa.select("module_status", f"module_name=eq.{_alert_key(uid, code)}&select=detail")
     if not rows or not (rows[0].get("detail") or {}).get("active"):
         return False
@@ -779,7 +779,10 @@ def api_vote():
     if not supa.enabled():
         return jsonify({"ok": False, "reason": "db 未設定"})
     key = f"stock_vote_{date}"
-    rows = supa.select("module_status", f"module_name=eq.{key}&select=detail")
+    try:      # 12-30：讀不到不能當 0 票往回寫，會把票數洗掉
+        rows = supa.select_strict("module_status", f"module_name=eq.{key}&select=detail")
+    except Exception:
+        return jsonify({"ok": False, "reason": "資料庫暫時讀不到，等一下再投"})
     cur = (rows[0].get("detail") if rows else None) or {}
     cur[vote] = int(cur.get(vote, 0)) + 1
     supa.upsert("module_status", [{
@@ -849,7 +852,7 @@ def health():
 
 @app.route("/version")
 def version():
-    return "2026-12-23-closed-dates", 200
+    return "2026-12-30-read-strict", 200
 
 @app.route("/tasks/partner_watch", methods=["GET", "POST"])
 def task_partner_watch():
@@ -1121,7 +1124,7 @@ def _group_seen(tid, event, token):
         return
     key = f"line_group:{tid}"
     try:
-        rows = supa.select("module_status", f"module_name=eq.{key}&select=detail") or []
+        rows = supa.select_strict("module_status", f"module_name=eq.{key}&select=detail") or []   # 讀不到就跳到 except，不把整份名單洗掉
         d = (rows[0].get("detail") if rows else None) or {}
         groups = d.get("groups") or {}
         g = groups.get(gid) or {"type": src.get("type"), "members": {}, "first_seen": datetime.utcnow().isoformat()}
